@@ -22,6 +22,7 @@ pub enum ConfigState {
 #[serde(rename_all = "camelCase")]
 pub struct CodexEnv {
     pub builtin_relay: bool,
+    pub catalog_ready: bool,
     /// Codex 目录是否存在
     pub home_exists: bool,
     pub home: String,
@@ -52,6 +53,7 @@ pub struct CodexEnv {
 #[serde(rename_all = "camelCase")]
 pub struct ClaudeEnv {
     pub configured_models: Vec<String>,
+    pub gateway_discovery: bool,
     pub home_exists: bool,
     pub home: String,
     pub settings_state: SettingsState,
@@ -130,6 +132,7 @@ fn isolated_claude(result: Result<ClaudeEnv>, empty: fn() -> Result<ClaudeEnv>) 
 fn codex_not_read() -> Result<CodexEnv> {
     Ok(CodexEnv {
         builtin_relay: false,
+        catalog_ready: false,
         home_exists: false,
         home: paths::codex_home()?.to_string_lossy().to_string(),
         config_state: ConfigState::Missing,
@@ -151,6 +154,7 @@ fn codex_not_read() -> Result<CodexEnv> {
 fn claude_not_read() -> Result<ClaudeEnv> {
     Ok(ClaudeEnv {
         configured_models: Vec::new(),
+        gateway_discovery: false,
         home_exists: false,
         home: paths::claude_home()?.to_string_lossy().to_string(),
         settings_state: SettingsState::Missing,
@@ -237,6 +241,7 @@ fn scan_codex(provider_id: &str, expected_url: &[String], gateway: &str, preferr
     };
 
     Ok(CodexEnv {
+        catalog_ready: cfg_text.as_deref().is_some_and(crate::codex_catalog::ready),
         builtin_relay: cfg_text.as_deref().is_some_and(codex_config::has_builtin_relay),
         home_exists,
         home: home.to_string_lossy().to_string(),
@@ -293,6 +298,7 @@ fn scan_claude(anthropic_base_url: &[String], gateway: &str, preferred: Option<&
     assessment.finish(managed_by_us);
 
     Ok(ClaudeEnv {
+        gateway_discovery: text.as_deref().is_some_and(claude_config::discovery_enabled),
         configured_models: {
             let value = text.as_deref().and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
             [claude_config::KEY_DEFAULT_OPUS, claude_config::KEY_DEFAULT_SONNET, claude_config::KEY_DEFAULT_HAIKU].iter().map(|name| value.as_ref().and_then(|value| value.get("env")?.get(*name)?.as_str()).unwrap_or_default().to_owned()).collect()
@@ -366,6 +372,7 @@ fn scan_claude_desktop(expected: &[String], gateway: &str, preferred: Option<&st
     }
     assessment.finish(managed_by_us);
     Ok(ClaudeEnv {
+        gateway_discovery: false,
         configured_models: current.as_ref().map(|entry| entry.models.clone()).unwrap_or_default(),
         home_exists: home.is_dir(),
         home: path.unwrap_or(home).to_string_lossy().to_string(),

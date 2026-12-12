@@ -64,6 +64,9 @@ pub fn parse(config_text: &str) -> Result<DocumentMut> {
 /// 只动 3 个顶层键 + 1 个 [model_providers.<id>] 段。
 /// [marketplaces.*]、[plugins.*]、notify、用户注释 —— 一个字不动。
 pub fn apply(config_text: &str, cfg: &ProviderConfig, cleanup: bool) -> Result<String> {
+    if cfg.wire_api != "responses" {
+        return Err(AppError::Other("Codex 仅支持 Responses 接口，请更新服务配置".into()));
+    }
     let mut doc = parse(config_text)?;
 
     {

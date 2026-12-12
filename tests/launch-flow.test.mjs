@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { configurationMatches, desktopModels, launchWithConfiguration, saveLaunchConfiguration } from '../src/launchFlow.ts';
+import { configurationMatches, desktopModels, fallbackClaudeMenu, gatewayClaudeModels, launchWithConfiguration, saveLaunchConfiguration } from '../src/launchFlow.ts';
 
 const request = { profileId:'key-1', baseUrl:'https://gateway.dkby.com/v1', model:'model', reasoningEffort:'medium', claudeModel:'claude-model' };
 const config = (status = 'official', id = null, currentModel = 'model') => ({ configurationStatus:status, activeProfileId:id, currentModel, currentReasoningEffort:'medium' });
@@ -140,6 +140,32 @@ test('Claude desktop verifies the written list including gateway extras, and rew
   await ready.launch(); assert.deepEqual(ready.calls,['validate','scan','launch']);
 });
 
+test('Claude desktop menu comes from the gateway catalog: Claude models on Messages, no duplicates', () => {
+  const catalog = [
+    { id:'claude-fable-5-2', endpoints:[] },
+    { id:'claude-opus-5-5', endpoints:['chat.completions','messages'] },
+    { id:'claude-only-chat', endpoints:['chat.completions'] },
+    { id:'gpt-6-sol', endpoints:['responses'] },
+    { id:'claude-opus-5-5', endpoints:['messages'] },
+  ];
+  assert.deepEqual(gatewayClaudeModels(catalog), ['claude-fable-5-2','claude-opus-5-5']);
+  assert.deepEqual(gatewayClaudeModels(null), []);
+});
+
+test('Claude desktop launch is not blocked when only the gateway extras differ; save still rewrites them', async () => {
+  const extras = { claudeOpusModel:'claude-model', claudeSonnetModel:'sonnet', claudeHaikuModel:'sonnet', claudeDesktopExtraModels:['fable','sonnet-5'] };
+  const value = config('configured','key-1','claude-model');
+  const older = environment({...value,configuredModels:['claude-model','sonnet','fable']});
+  const ready = fixture([older],'claude','desktop',extras);
+  await ready.launch(); assert.deepEqual(ready.calls,['validate','scan','launch']);
+  const written = environment({...value,configuredModels:['claude-model','sonnet','fable','sonnet-5']});
+  const f = fixture([older,written],'claude','desktop',extras);
+  await f.save(); assert.deepEqual(f.calls,['scan','apply','scan']);
+  // 默认模型或别名变了：只启动也要先保存
+  const changed = fixture([environment({...value,configuredModels:['claude-model','other','fable']})],'claude','desktop',extras);
+  await assert.rejects(changed.launch(),/先保存并写入配置/);
+});
+
 test('button readiness uses the correct configuration, model and reasoning effort', () => {
   const matched=config('configured','key-1','claude-model');
   const env={codex:config('configured','key-1'),claude:matched,claudeDesktop:config()};
@@ -150,4 +176,45 @@ test('button readiness uses the correct configuration, model and reasoning effor
   assert.equal(configurationMatches('codex','desktop','key-1',env,'changed','medium'),false);
   assert.equal(configurationMatches('codex','desktop','current',null,'',''),true);
   assert.equal(configurationMatches('codex','desktop','key-1',null,'model','medium'),false);
+});
+
+test('Codex desktop refreshes the catalog on save and verifies visibility', async () => {
+  const ready = environment({ ...config('configured', 'key-1'), catalogReady: true });
+  const f = fixture([ready], 'codex', 'desktop', { codexExtraModels: ['gpt-6.3-astra'] });
+  await f.save();
+  assert.equal(f.applied[0].codexDesktop, true);
+  assert.deepEqual(f.applied[0].codexExtraModels, ['gpt-6.3-astra']);
+  for (const stale of [{ catalogReady: false }, { builtinRelay: true }]) {
+    const env = environment({ ...ready.codex, ...stale });
+    assert.equal(configurationMatches('codex', 'desktop', 'key-1', env, 'model', 'medium'), false);
+    assert.equal(configurationMatches('codex', 'cli', 'key-1', env, 'model', 'medium'), true);
+    await assert.rejects(fixture([env], 'codex', 'desktop').save(), /配置已写入/);
+  }
+});
+
+test('Claude custom catalog honors Messages and excludes incompatible models', () => {
+  const list = [
+    { id: 'claude-sonnet', endpoints: [] },
+    { id: 'custom-alias', endpoints: ['messages'] },
+    { id: 'claude-incompatible', endpoints: ['responses'] },
+    { id: 'gpt-other', endpoints: [] },
+  ];
+  assert.deepEqual(gatewayClaudeModels(list, true), ['claude-sonnet', 'custom-alias']);
+  assert.deepEqual(gatewayClaudeModels(list), ['claude-sonnet']);
+});
+
+test('Claude menu fallback only reuses a verified matching service', () => {
+  const current = { ...config('configured', 'key-1'), configuredModels: ['claude-old', 'claude-extra'] };
+  assert.deepEqual(fallbackClaudeMenu(current, 'key-1', ['fallback']), current.configuredModels);
+  assert.deepEqual(fallbackClaudeMenu(current, 'other', []), []);
+  assert.deepEqual(fallbackClaudeMenu({ ...current, configurationStatus: 'unknown' }, 'key-1', ['fallback']), ['fallback']);
+});
+
+test('Claude CLI repairs missing discovery even when model and aliases already match', async () => {
+  const current = config('configured', 'key-1', 'claude-model');
+  const initial = environment({ ...current, gatewayDiscovery: false });
+  const repaired = environment({ ...current, gatewayDiscovery: true });
+  const f = fixture([initial, repaired], 'claude', 'cli', { claudeGatewayDiscovery: true });
+  await f.save();
+  assert.equal(f.applied[0].claudeGatewayDiscovery, true);
 });

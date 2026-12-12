@@ -72,7 +72,7 @@ jobs:
       # 一个平台挂了，另一个照常出包，便于定位问题
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(inputs.platform == 'macos' && '[{"os":"macos-15-intel","label":"macos"}]' || inputs.platform == 'windows' && '[{"os":"windows-2022","label":"windows"}]' || '[{"os":"macos-15-intel","label":"macos"},{"os":"windows-2022","label":"windows"}]') }}
+        include: ${{ fromJSON(inputs.platform == 'macos' && '[{"os":"macos-15","label":"macos"}]' || inputs.platform == 'windows' && '[{"os":"windows-2022","label":"windows"}]' || '[{"os":"macos-15","label":"macos"},{"os":"windows-2022","label":"windows"}]') }}
 
     steps:
       - uses: actions/checkout@v4
@@ -293,8 +293,11 @@ jobs:
       - name: Collect macOS assets
         if: runner.os == 'macOS'
         shell: bash
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: |
-          set -euxo pipefail
+          set -euo pipefail
           mkdir -p release-assets
           BUNDLE=src-tauri/target/universal-apple-darwin/release/bundle
           APP=$(find "$BUNDLE/macos" -maxdepth 1 -name "*.app" -type d | head -1)
@@ -318,7 +321,13 @@ jobs:
             "release-assets/StarNexus-Key-Tool_macOS_universal.zip"
 
           DMG=$(find "$BUNDLE/dmg" -maxdepth 1 -name "*.dmg" -type f | head -1 || true)
-          [ -n "$DMG" ] && cp "$DMG" "release-assets/StarNexus-Key-Tool_macOS_universal.dmg"
+          test -n "$DMG"
+          if ! xcrun stapler validate "$DMG"; then
+            xcrun notarytool submit "$DMG" --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" --wait
+            xcrun stapler staple "$DMG"
+            xcrun stapler validate "$DMG"
+          fi
+          cp "$DMG" "release-assets/StarNexus-Key-Tool_macOS_universal.dmg"
           # Copy the archive produced and signed by Tauri unchanged.
           cp "$BUNDLE/macos/"*.app.tar.gz "release-assets/StarNexus-Key-Tool_macOS.app.tar.gz"
           cp "$BUNDLE/macos/"*.app.tar.gz.sig "release-assets/StarNexus-Key-Tool_macOS.app.tar.gz.sig"

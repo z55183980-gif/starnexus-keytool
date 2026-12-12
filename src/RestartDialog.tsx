@@ -15,9 +15,10 @@ export function mergePrompt(prev: RestartPrompt | null, next: RestartPrompt): Re
 }
 
 /** 运行中的桌面版只在启动时读配置：请用户确认后由本工具直接退出并重新打开它 */
-export function RestartDialog({ prompt, onClose, log }: {
+export function RestartDialog({ prompt, onClose, onRestarted, log }: {
   prompt: RestartPrompt;
   onClose: () => void;
+  onRestarted: () => void;
   log: (kind: "ok" | "err" | "info", text: string) => void;
 }) {
   const names = prompt.targets.map(x => t(DESKTOP_NAME[x] ?? x)).join(t("、"));
@@ -27,7 +28,8 @@ export function RestartDialog({ prompt, onClose, log }: {
       log("info", t("正在重启 {name}", { name }));
       try {
         await api.restartDesktopClient(target);
-        log("ok", t("{name} 已重新打开，新配置已生效", { name }));
+        onRestarted();
+        log("ok", t("{name} 已重新打开，请在客户端确认当前模型", { name }));
       } catch (e) {
         log("err", t(String(e).replace(/^Error:\s*/, "")));
       }

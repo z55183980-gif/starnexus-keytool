@@ -108,6 +108,9 @@ pub struct AppState {
 #[serde(rename_all = "camelCase")]
 pub struct DesktopKeyRecord {
     pub profile_id: String,
+    /// 实际改写配置前仍在运行的桌面主进程（PID 和创建时间）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_before_write: Option<String>,
     /// 写入时那把密钥的 SHA-256；密钥后来被换掉就不再算匹配
     pub key_hash: String,
     /// 第一次看到的密文；之后密文变了说明有人在桌面版里改过密钥
@@ -131,6 +134,11 @@ pub struct DesktopEntry<'a> {
 }
 
 impl DesktopKeyRecord {
+    pub fn restart_pending(&self, path: &str, current_instance: impl FnOnce() -> Option<String>) -> bool {
+        self.path.as_deref() == Some(path)
+            && self.instance_before_write.as_deref().is_some_and(|old| current_instance().as_deref() == Some(old))
+    }
+
     /// 认出密文就返回密钥编号。首次见到的密文只在条目、地址、模型都与写入时一致、
     /// 且该密钥未被替换时才绑定；绑定后密文一变就不再认。
     /// 残余风险：写入后、首次扫描前若在桌面版里换成同地址同模型的另一把密钥，仍会被误认。
@@ -162,9 +170,10 @@ pub fn key_hash(key: &str) -> String {
 }
 
 /// 写入桌面版后记下这次写入的密钥和条目；密文要等桌面版自己加密后才出现。
-pub fn remember_desktop_key(profile_id: &str, key: &str, entry: &DesktopEntry) -> Result<()> {
+pub fn remember_desktop_key(profile_id: &str, key: &str, entry: &DesktopEntry, instance_before_write: Option<String>) -> Result<()> {
     let record = DesktopKeyRecord {
         profile_id: profile_id.into(),
+        instance_before_write,
         key_hash: key_hash(key),
         sealed: None,
         path: Some(entry.path.into()),
@@ -471,12 +480,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restart_warning_only_follows_the_same_instance_and_written_entry() {
+        let old = "123:1000";
+        let mut record: DesktopKeyRecord = serde_json::from_str(r#"{"profileId":"A","keyHash":"","path":"cfg"}"#).unwrap();
+        assert!(!record.restart_pending("cfg", || panic!("legacy record has no restart evidence")));
+        record.instance_before_write = Some(old.into());
+        assert!(record.restart_pending("cfg", || Some(old.into())));
+        assert!(!record.restart_pending("cfg", || Some("123:2000".into()))); // recycled PID
+        assert!(!record.restart_pending("cfg", || Some("456:2000".into()))); // manual or managed restart
+        assert!(!record.restart_pending("cfg", || None)); // stopped or unknown
+        assert!(!record.restart_pending("another-config", || Some(old.into())));
+    }
+
+    #[test]
     fn sealed_desktop_key_binds_only_to_the_unchanged_entry_it_was_written_to() {
         let models = vec!["m1".to_string()];
         let entry = |path, base_url, models| DesktopEntry { path, base_url, models };
         let fresh = || DesktopKeyRecord {
             profile_id: "A".into(), key_hash: key_hash("sk-a"), sealed: None,
             path: Some("cfg-1".into()), base_url: Some("https://gw.example".into()), models: models.clone(),
+            ..Default::default()
         };
         let written = entry("cfg-1", Some("https://gw.example/"), &models);
 

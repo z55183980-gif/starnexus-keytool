@@ -43,6 +43,8 @@ fn targets(codex: bool, claude: bool) -> Result<Vec<(String, PathBuf)>> {
     if codex {
         files.push(("config.toml".into(), paths::config_path()?));
         files.push(("auth.json".into(), paths::auth_path()?));
+        files.push(("codex-ownership.json".into(), paths::ownership_path()?));
+        files.push(("codex-models.json".into(), paths::catalog_path()?));
     }
     if claude {
         files.push((
@@ -61,7 +63,6 @@ const DESKTOP_APP: &str = "claude-desktop-app.json";
 /// Resolve trusted locations without reading another client's configuration.
 fn all_targets() -> Result<Vec<(String, PathBuf)>> {
     let mut files = targets(true, true)?;
-    files.push(("codex-ownership.json".into(), paths::ownership_path()?));
     files.push((DESKTOP_META.into(), crate::claude_desktop::meta_path()?));
     files.push((DESKTOP_APP.into(), crate::claude_desktop::app_config_path()?));
     Ok(files)

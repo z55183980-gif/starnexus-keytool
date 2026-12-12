@@ -51,7 +51,7 @@ fn validate(config: &api::RemoteConfig) -> Result<()> {
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
-        || !["responses", "chat"].contains(&config.wire_api.as_str())
+        || config.wire_api != "responses"
     {
         return Err(AppError::Other("远程配置格式无效".into()));
     }

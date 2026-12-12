@@ -511,12 +511,18 @@ pub async fn list_profile_models(
     profile_id: String,
     base_url: String,
     ignore_proxy: bool,
+    tool: Option<String>,
 ) -> Result<Vec<api::ModelInfo>> {
     crate::updates::ensure_supported()?;
     let key = state::load_profile_key(&profile_id)?
         .ok_or_else(|| AppError::Other("这一条还没填 API Key".into()))?;
-    // 其他服务：没有 AI 的模型目录，读它的 /models（优先 Codex 地址；只填了 Claude 地址就试 <地址>/v1）
+    // Claude 与 Codex 可以使用完全不同的网关。
     if let Some(p) = state::find_profile(&profile_id)?.filter(|p| p.is_custom()) {
+        if tool.as_deref() == Some("claude") {
+            let base = p.anthropic_base(&base_url)
+                .ok_or_else(|| AppError::Other("这把密钥没有填 Claude 地址".into()))?;
+            return api::claude_catalog(&base, &key, ignore_proxy).await;
+        }
         let base = p
             .openai_base(&base_url)
             .or_else(|| p.anthropic_base(&base_url).map(|u| format!("{}/v1", u.trim_end_matches("/v1"))))
@@ -576,6 +582,8 @@ pub struct ApplyRequest {
     pub configure_codex: bool,
     #[serde(default)]
     pub codex_desktop: bool,
+    #[serde(default)]
+    pub codex_extra_models: Option<Vec<String>>,
     pub model: String,
     pub reasoning_effort: String,
     pub cleanup_residue: bool,
@@ -593,8 +601,9 @@ pub struct ApplyRequest {
     // —— Claude 桌面版（第三方推理配置，和 CLI 的 settings.json 是两份）——
     #[serde(default)]
     pub configure_claude_desktop: bool,
-    /// 桌面版模型菜单补上的网关模型，由前端随请求带来，写后核对用的也是这一份。
-    /// 老前端不带时按远程配置（其他服务的密钥一律不补）
+    #[serde(default)]
+    pub claude_gateway_discovery: bool,
+    /// 桌面版菜单由前端按目标服务读取，写后核对同一份列表。
     #[serde(default)]
     pub claude_desktop_extra_models: Option<Vec<String>>,
 }
@@ -605,6 +614,7 @@ pub struct ApplyResult {
     pub backup_id: String,
     pub wrote_codex_config: bool,
     pub wrote_codex_auth: bool,
+    pub catalog_pending: bool,
     pub wrote_claude_settings: bool,
     pub wrote_claude_desktop: bool,
     /// 写了 Claude 桌面版，但用户在桌面版里选的是官方登录：配置不会生效，前端弹窗说明
@@ -770,7 +780,10 @@ pub fn apply_config_blocking(req: ApplyRequest) -> Result<ApplyResult> {
             out.warnings
                 .push("认证由系统密钥库或其他存储管理；已保留原认证，仅配置独立的网关凭据".into());
         }
-        let new_cfg = codex_config::apply(existing, &provider, req.cleanup_residue)?;
+        let mut new_cfg = codex_config::apply(existing, &provider, req.cleanup_residue)?;
+        if req.codex_desktop {
+            crate::codex_catalog::stage(&mut txn, &mut ownership, &mut new_cfg, req.codex_extra_models.as_deref(), &mut out)?;
+        }
         txn.stage_text(&codex_cfg_path, snapshot.as_deref(), Some(&new_cfg));
         out.wrote_codex_config = true;
         out.paths.push(codex_cfg_path.to_string_lossy().to_string());
@@ -816,9 +829,12 @@ pub fn apply_config_blocking(req: ApplyRequest) -> Result<ApplyResult> {
             opus_model: req.claude_opus_model.clone(),
             sonnet_model: req.claude_sonnet_model.clone(),
             haiku_model: req.claude_haiku_model.clone(),
-            gateway_model_discovery: !profile.is_custom(),
+            gateway_model_discovery: !profile.is_custom() || req.claude_gateway_discovery,
         };
         let merged = claude_config::merge(existing.as_deref(), &settings)?;
+        if let Some(warning) = claude_config::model_restriction(&merged) {
+            out.warnings.push(warning);
+        }
         txn.stage_text(&claude_path, existing.as_deref(), Some(&merged));
         out.wrote_claude_settings = true;
         out.paths.push(claude_path.to_string_lossy().to_string());
@@ -826,13 +842,12 @@ pub fn apply_config_blocking(req: ApplyRequest) -> Result<ApplyResult> {
 
     // ——— Claude 桌面版 ———
     // 写入后桌面版会把明文密钥加密；记下这次写入的条目，之后才能认出那段密文
-    let mut desktop_written: Option<(String, claude_desktop::Current)> = None;
+    let mut desktop_written = None;
     if let Some((path, meta_before, new_meta, existing)) = existing_desktop {
         // 先放用户选的默认模型和别名模型（第一个是桌面版的默认），再补网关上其余的 Claude 模型；
-        // 其他服务的密钥不补，那边没有这些模型
         let extra = match (&req.claude_desktop_extra_models, profile.is_custom()) {
-            (_, true) => Vec::new(),
-            (Some(list), false) => list.clone(),
+            (Some(list), _) => list.clone(),
+            (None, true) => Vec::new(),
             (None, false) => crate::updates::configuration()?.claude_desktop_extra_models,
         };
         let models = claude_desktop::model_list_with(
@@ -840,8 +855,19 @@ pub fn apply_config_blocking(req: ApplyRequest) -> Result<ApplyResult> {
             &extra,
         );
         let merged = claude_desktop::merge(existing.as_deref(), &anthropic_base, &api_key, &models)?;
-        desktop_written = claude_desktop::current(&merged).map(|current| (path.to_string_lossy().to_string(), current));
-        if existing.as_deref() != Some(merged.as_str()) {
+        let changed = existing.as_deref() != Some(merged.as_str());
+        desktop_written = claude_desktop::current(&merged).map(|current| {
+            let instance = if changed {
+                crate::client_restart::claude_instance()
+            } else {
+                // Saving identical bytes still records ownership, but does not create a new restart obligation.
+                state::load().ok().and_then(|st| st.claude_desktop_key)
+                    .filter(|record| record.path.as_deref() == path.to_str())
+                    .and_then(|record| record.instance_before_write)
+            };
+            (path.to_string_lossy().to_string(), current, instance)
+        });
+        if changed {
             txn.stage_text(&path, existing.as_deref(), Some(&merged));
             if let Some(meta) = new_meta {
                 txn.stage_text(&claude_desktop::meta_path()?, meta_before.as_deref(), Some(&meta));
@@ -859,9 +885,9 @@ pub fn apply_config_blocking(req: ApplyRequest) -> Result<ApplyResult> {
         out.backup_id = backup::create_for_paths(&txn.paths())?;
         txn.commit()?;
     }
-    if let Some((config, current)) = desktop_written {
+    if let Some((config, current, instance)) = desktop_written {
         let entry = state::DesktopEntry { path: &config, base_url: current.base_url.as_deref(), models: &current.models };
-        if let Err(e) = state::remember_desktop_key(&req.profile_id, &api_key, &entry) {
+        if let Err(e) = state::remember_desktop_key(&req.profile_id, &api_key, &entry, instance) {
             out.warnings.push(format!("配置已写入，但记录桌面版密钥失败：{}", e));
         }
     }
@@ -931,6 +957,7 @@ pub fn revert_to_official_blocking(codex: bool, claude: bool, claude_desktop: Op
                     return Err(AppError::Other("auth.json 里的 API Key 不是本工具保存的任何一把密钥，无法确认归属。为避免删错密钥或将网关密钥发往官方，请先备份并在 Codex 中移除第三方凭据，再切回官方。".into()));
                 }
             }
+            crate::codex_catalog::remove_owned(&mut txn, &ownership)?;
             if previous.is_some() { txn.stage(&journal, previous, None); }
         }
     }
@@ -1018,16 +1045,19 @@ pub fn rebuild_minimal_config_blocking(req: ApplyRequest) -> Result<ApplyResult>
     };
 
     // 从空文档生成；提交前会先备份原文件。
-    let new_cfg = codex_config::apply("", &provider, false)?;
+    let mut new_cfg = codex_config::apply("", &provider, false)?;
 
     let mut txn = TwoFileTxn::new();
-    txn.stage_text(&cfg_path, original.as_deref(), Some(&new_cfg));
     let journal = paths::ownership_path()?;
     let previous = crate::atomic::read_optional(&journal)?;
     let (mut ownership, journal_corrupt) = crate::codex_ownership::Ownership::from_bytes(previous.as_deref());
     if journal_corrupt {
         out.warnings.push(JOURNAL_CORRUPT.into());
     }
+    if req.codex_desktop {
+        crate::codex_catalog::stage(&mut txn, &mut ownership, &mut new_cfg, req.codex_extra_models.as_deref(), &mut out)?;
+    }
+    txn.stage_text(&cfg_path, original.as_deref(), Some(&new_cfg));
     ownership.record(true, "", &new_cfg);
     txn.stage(&journal, previous, Some(serde_json::to_vec(&ownership)?));
     out.wrote_codex_config = true;
@@ -1061,7 +1091,7 @@ fn repair_claude_env_blocking(req: ApplyRequest) -> Result<ApplyResult> {
         opus_model: req.claude_opus_model,
         sonnet_model: req.claude_sonnet_model,
         haiku_model: req.claude_haiku_model,
-        gateway_model_discovery: !profile.is_custom(),
+        gateway_model_discovery: !profile.is_custom() || req.claude_gateway_discovery,
     };
     let merged = claude_config::merge(Some(&repaired), &settings)?;
     let mut txn = TwoFileTxn::new();
@@ -1072,6 +1102,9 @@ fn repair_claude_env_blocking(req: ApplyRequest) -> Result<ApplyResult> {
         paths: vec![path.to_string_lossy().to_string()],
         ..Default::default()
     };
+    if let Some(warning) = claude_config::model_restriction(&merged) {
+        out.warnings.push(warning);
+    }
     out.backup_id = backup::create_for_paths(&txn.paths())?;
     txn.commit()?;
     Ok(out)
@@ -1093,6 +1126,8 @@ fn codex_uses_external_auth_store(config: &str) -> bool {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HealthRequest {
+    #[serde(default)]
+    pub refresh: bool,
     pub tool: health::Tool,
     /// "current" | "official" | 某把密钥的 id（与启动卡片上的选择一致）
     pub service: String,
@@ -1120,10 +1155,24 @@ impl HealthRequest {
     }
 }
 
-/// 连接测试成功的结果按「密钥 + 地址 + 代理设置」缓存，App 关掉就清空。
+/// 连接测试成功的结果按「密钥 + 地址 + 代理设置」缓存，五分钟后过期，手动复查时清空。
 /// 失败不缓存：用户修好密钥或网络后，下次刷新会立刻重测。
 #[derive(Default)]
-pub struct HealthCache(std::sync::Mutex<std::collections::HashMap<u64, Vec<String>>>);
+pub struct HealthCache(std::sync::Mutex<std::collections::HashMap<u64, (std::time::Instant, Vec<String>)>>);
+
+impl HealthCache {
+    fn get(&self, key: u64) -> Option<Vec<String>> {
+        let mut cache = self.0.lock().ok()?;
+        cache.retain(|_, (time, _)| time.elapsed().as_secs() < 300);
+        cache.get(&key).map(|(_, rows)| rows.clone())
+    }
+
+    fn put(&self, key: u64, rows: Vec<String>) {
+        if let Ok(mut cache) = self.0.lock() {
+            cache.insert(key, (std::time::Instant::now(), rows));
+        }
+    }
+}
 
 /// 用某把密钥测一次连接。成功的结果按「密钥 + 地址 + 代理设置」缓存。
 async fn connection_for(
@@ -1139,16 +1188,14 @@ async fn connection_for(
         (key, openai_base, ignore_proxy).hash(&mut h);
         h.finish()
     };
-    if let Some(models) = cache.0.lock().ok().and_then(|c| c.get(&fingerprint).cloned()) {
+    if let Some(models) = cache.get(fingerprint) {
         return Connection::Ok(models);
     }
     match api::list_models(openai_base, key, ignore_proxy).await {
         Err(_) => Connection::Network,
         Ok(r) if !r.ok => Connection::Http(r.status),
         Ok(r) => {
-            if let Ok(mut c) = cache.0.lock() {
-                c.insert(fingerprint, r.models.clone());
-            }
+            cache.put(fingerprint, r.models.clone());
             Connection::Ok(r.models)
         }
     }
@@ -1163,7 +1210,7 @@ async fn catalog_for(key: &str, openai_base: &str, ignore_proxy: bool, cache: &H
         h.finish()
     };
     // 缓存里每行存「模型\t接口,接口」
-    if let Some(rows) = cache.0.lock().ok().and_then(|c| c.get(&fingerprint).cloned()) {
+    if let Some(rows) = cache.get(fingerprint) {
         return rows
             .iter()
             .filter_map(|r| r.split_once('\t'))
@@ -1176,9 +1223,7 @@ async fn catalog_for(key: &str, openai_base: &str, ignore_proxy: bool, cache: &H
     let Ok(Some(list)) = api::list_catalog(openai_base, key, ignore_proxy).await else {
         return Vec::new();
     };
-    if let Ok(mut c) = cache.0.lock() {
-        c.insert(fingerprint, list.iter().map(|m| format!("{}\t{}", m.id, m.endpoints.join(","))).collect());
-    }
+    cache.put(fingerprint, list.iter().map(|m| format!("{}\t{}", m.id, m.endpoints.join(","))).collect());
     list
 }
 
@@ -1209,12 +1254,9 @@ pub async fn run_health(req: &HealthRequest, cache: &HealthCache) -> Result<Vec<
                 claude_desktop::Applied::Config(path) => {
                     let text = read_text_optional(&path)?;
                     let restart_pending = service != Service::Official
-                        && text
-                            .as_deref()
-                            .and_then(claude_desktop::current)
-                            .and_then(|c| c.api_key)
-                            .is_some_and(|k| !claude_desktop::is_sealed(&k))
-                        && claude_desktop::running();
+                        && state::load()?.claude_desktop_key.is_some_and(|record| {
+                            record.restart_pending(&path.to_string_lossy(), crate::client_restart::claude_instance)
+                        });
                     (
                         health::check_claude_desktop(
                             text.as_deref(),
@@ -1255,8 +1297,13 @@ pub async fn run_health(req: &HealthRequest, cache: &HealthCache) -> Result<Vec<
             Tool::Codex => {
                 let text = read_text_optional(&paths::config_path()?)?;
                 let auth = read_text_optional(&paths::auth_path()?)?;
+                let mut checks = health::check_codex(text.as_deref(), &openai_base, service);
+                if req.mode == "desktop" && service != Service::Official && text.as_deref().is_some_and(|cfg|
+                    codex_config::has_builtin_relay(cfg) || (codex_config::current_bearer_token(cfg, PROVIDER_ID).is_some() && !crate::codex_catalog::ready(cfg))) {
+                    checks.push(health::Issue { id: "X4", level: health::Level::Warn, text: "Codex 桌面版需要同步模型目录或修复服务配置".into(), fix: health::Fix::Rewrite });
+                }
                 (
-                    health::check_codex(text.as_deref(), &openai_base, service),
+                    checks,
                     health::current_codex(text.as_deref(), auth.as_deref(), &openai_base, PROVIDER_ID),
                 )
             }
@@ -1301,6 +1348,7 @@ pub async fn run_health(req: &HealthRequest, cache: &HealthCache) -> Result<Vec<
                 ("sonnet", req.sonnet_model.clone()),
                 ("haiku", req.haiku_model.clone()),
             ],
+            desktop_menu: Vec::new(),
         }),
         Service::Current => current,
         Service::Official => None,
@@ -1317,6 +1365,16 @@ pub async fn run_health(req: &HealthRequest, cache: &HealthCache) -> Result<Vec<
         if req.tool == Tool::Claude {
             let aliases: Vec<(&str, &str)> = t.aliases.iter().map(|(l, m)| (*l, m.as_str())).collect();
             issues.extend(health::check_aliases(&conn, &aliases));
+        }
+        // 桌面版沿用当前配置：菜单按这把密钥的网关目录核对（跟着「模型管理」走）。
+        // 读到目录才替换前面按远程配置列表做的 D6；读不到就保留那一条
+        if req.claude_desktop() && service == Service::Current && !t.desktop_menu.is_empty() {
+            let catalog = catalog_for(&t.key, &openai_base, req.ignore_proxy, cache).await;
+            let gateway = api::claude_desktop_models(&catalog);
+            if !gateway.is_empty() {
+                issues.retain(|i| i.id != "D6");
+                issues.extend(health::check_desktop_menu(&t.desktop_menu, &gateway, true));
+            }
         }
     }
 
@@ -1336,6 +1394,9 @@ pub async fn health_check(
     req: HealthRequest,
     cache: tauri::State<'_, HealthCache>,
 ) -> Result<Vec<health::Issue>> {
+    if req.refresh {
+        if let Ok(mut entries) = cache.0.lock() { entries.clear(); }
+    }
     run_health(&req, &cache).await
 }
 

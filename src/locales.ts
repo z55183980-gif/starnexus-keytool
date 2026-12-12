@@ -406,7 +406,8 @@ export const DICT: Record<string, [string, string]> = {
   "较低": ["較低", "Low"],
   "中等 — 推荐": ["中等 — 推薦", "Medium — recommended"],
   "较高": ["較高", "High"],
-  "最高 — 部分模型支持": ["最高 — 部分模型支援", "Extra high — some models only"],
+  "无法获取 Claude 模型目录，已优先保留当前服务的模型菜单": ["無法取得 Claude 模型目錄，已優先保留目前服務的模型選單", "Claude catalog unavailable. Reusing the current service menu when available."],
+  "超高": ["超高", "Extra high"],
 
   // —— 输出面板 ——
   "就绪。保存、写入配置、启动和体检的结果会显示在这里。": ["就緒。儲存、寫入設定、啟動和健康檢查的結果會顯示在這裡。", "Ready. Results of saving, writing config, launching and health checks appear here."],
@@ -760,7 +761,7 @@ export const DICT: Record<string, [string, string]> = {
   "立即重启": ["立即重新啟動", "Restart now"],
   "正在重启…": ["正在重新啟動…", "Restarting…"],
   "正在重启 {name}": ["正在重新啟動 {name}", "Restarting {name}"],
-  "{name} 已重新打开，新配置已生效": ["{name} 已重新開啟，新設定已生效", "{name} has been reopened with the new config"],
+  "{name} 已重新打开，请在客户端确认当前模型": ["{name} 已重新開啟，請在用戶端確認目前模型", "{name} reopened. Check the selected model in the client."],
   "没能退出客户端，请手动完全退出（包括托盘图标）后再打开": ["未能結束用戶端，請手動完全結束（包括系統匣圖示）後再開啟", "Couldn't quit the client. Quit it completely (including the tray icon) and reopen it"],
   "只能重启桌面版客户端": ["只能重新啟動桌面版用戶端", "Only desktop clients can be restarted"],
   "预览模式：未重启真实程序": ["預覽模式：未重新啟動真實程式", "Preview mode: no real app was restarted"],

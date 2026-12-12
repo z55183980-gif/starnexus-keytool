@@ -21,6 +21,8 @@ impl Field {
 pub struct Ownership {
     model: Field,
     effort: Field,
+    catalog: Field,
+    pub catalog_hash: Option<String>,
     auth_hash: Option<String>,
     legacy_relay_hash: Option<String>,
 }
@@ -46,8 +48,13 @@ impl Ownership {
     }
 
     pub fn record(&mut self, first: bool, before: &str, after: &str) {
+        self.catalog.update(crate::codex_catalog::reference(before), crate::codex_catalog::reference(after), first);
         self.model.update(codex_config::current_model(before), codex_config::current_model(after), first);
         self.effort.update(codex_config::current_reasoning_effort(before), codex_config::current_reasoning_effort(after), first);
+    }
+
+    pub fn original_catalog(&self, current: Option<String>) -> Option<String> {
+        if current == self.catalog.written { self.catalog.original.clone() } else { current }
     }
 
     pub fn record_auth(&mut self, key: &str) { self.auth_hash = Some(key_hash(key)); }
@@ -69,7 +76,7 @@ impl Ownership {
 
     pub fn restore_fields(&self, config: &str) -> Result<String> {
         let mut doc = codex_config::parse(config)?;
-        for (name, field) in [("model", &self.model), ("model_reasoning_effort", &self.effort)] {
+        for (name, field) in [("model", &self.model), ("model_reasoning_effort", &self.effort), ("model_catalog_json", &self.catalog)] {
             if doc.get(name).is_some_and(|item| item.as_str().is_none()) { continue; }
             if doc.get(name).and_then(|item| item.as_str()) == field.written.as_deref() {
                 match &field.original {

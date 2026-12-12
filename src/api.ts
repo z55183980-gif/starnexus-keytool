@@ -133,8 +133,8 @@ export const testConnection = (
 
 /** 用已保存的 Key 测试，密钥不经过前端 */
 /** 这把密钥能用的模型和各自支持的接口（读网关目录，不计费） */
-export const listProfileModels = (profileId: string, baseUrl: string, ignoreProxy: boolean): Promise<ModelInfo[]> =>
-  DEV && S ? Promise.resolve(mock.mockCatalog()) : invoke<ModelInfo[]>("list_profile_models", { profileId, baseUrl, ignoreProxy });
+export const listProfileModels = (profileId: string, baseUrl: string, ignoreProxy: boolean, tool?: ToolId): Promise<ModelInfo[]> =>
+  DEV && S ? Promise.resolve(mock.mockCatalog()) : invoke<ModelInfo[]>("list_profile_models", { profileId, baseUrl, ignoreProxy, tool });
 
 // ——— 登录取 Key。只走浏览器登录；登录态只在后端内存里，前端只拿得到用户名和掩码 ———
 
@@ -177,6 +177,9 @@ export const restoreBackup = (id: string): Promise<void> =>
 
 export const applyConfig = (req: ApplyRequest): Promise<ApplyResult> =>
   DEV && S ? Promise.resolve(mock.mockApply(req)) : invoke<ApplyResult>("apply_config", { req });
+
+export const codexEfforts = (desktop: boolean): Promise<Record<string, string[]>> =>
+  DEV && S ? Promise.resolve({}) : invoke("codex_efforts", { desktop });
 
 export const healthCheck = (req: HealthRequest): Promise<HealthIssue[]> =>
   DEV && S ? Promise.resolve(mock.mockHealth(S, req)) : invoke<HealthIssue[]>("health_check", { req });

@@ -73,6 +73,40 @@ fn parse_lsappinfo_pids(text: &str) -> Vec<u32> {
         .collect()
 }
 
+/// Identity of the main Electron instance. Never use a helper or a CLI process as restart evidence.
+pub fn claude_instance() -> Option<String> {
+    #[cfg(windows)]
+    {
+        let script = format!(r#"Get-CimInstance Win32_Process -Filter "Name='claude.exe'" | Where-Object {{
+            $_.ExecutablePath -match '{}' -and $_.CommandLine -and $_.CommandLine -notmatch '(?:^|\s)"?--type=' -and $_.CreationDate
+        }} | ForEach-Object {{ '{{0}}:{{1}}' -f $_.ProcessId, $_.CreationDate.ToUniversalTime().Ticks }}"#, win::CLAUDE_MAIN);
+        let out = powershell(&script)?;
+        if !out.status.success() { return None; }
+        let text = String::from_utf8(out.stdout).ok()?;
+        let mut lines = text.lines();
+        let id = lines.next()?.trim();
+        let (pid, ticks) = id.split_once(':')?;
+        if lines.next().is_some() || pid.parse::<u32>().ok()? == 0 || ticks.parse::<u64>().ok()? == 0 {
+            return None;
+        }
+        return Some(id.to_owned());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let pids = mac_pids(Target::ClaudeDesktop);
+        let [pid] = pids.as_slice() else { return None };
+        let out = crate::process::output(
+            std::process::Command::new("/bin/ps").env("LC_ALL", "C")
+                .args(["-p", &pid.to_string(), "-o", "lstart="]),
+            crate::process::HELPER_TIMEOUT,
+        ).ok()?;
+        let started = std::str::from_utf8(&out.stdout).ok()?.trim();
+        return (out.status.success() && !started.is_empty()).then(|| format!("{pid}:{started}"));
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
 /// 桌面版是否在运行
 pub fn running(target: Target) -> bool {
     if target == Target::ClaudeDesktop && crate::claude_desktop::running() {

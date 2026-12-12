@@ -7,18 +7,22 @@ use std::time::{Duration, Instant};
 pub const HELPER_TIMEOUT: Duration = Duration::from_secs(5);
 const OUTPUT_LIMIT: usize = 64 * 1024;
 
-fn drain(mut pipe: impl Read) -> std::io::Result<Vec<u8>> {
+fn drain(mut pipe: impl Read, limit: usize) -> std::io::Result<Vec<u8>> {
     let mut result = Vec::new();
     let mut buffer = [0; 4096];
     loop {
         let n = pipe.read(&mut buffer)?;
         if n == 0 { return Ok(result); }
-        let keep = n.min(OUTPUT_LIMIT.saturating_sub(result.len()));
+        let keep = n.min(limit.saturating_sub(result.len()));
         result.extend_from_slice(&buffer[..keep]);
     }
 }
 
 pub fn output(command: &mut Command, timeout: Duration) -> Result<Output> {
+    output_limited(command, timeout, OUTPUT_LIMIT)
+}
+
+pub fn output_limited(command: &mut Command, timeout: Duration, limit: usize) -> Result<Output> {
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     {
@@ -30,8 +34,8 @@ pub fn output(command: &mut Command, timeout: Duration) -> Result<Output> {
     let stderr = child.stderr.take().expect("piped stderr");
     let (tx, rx) = std::sync::mpsc::channel();
     let err_tx = tx.clone();
-    std::thread::spawn(move || { let _ = tx.send((true, drain(stdout))); });
-    std::thread::spawn(move || { let _ = err_tx.send((false, drain(stderr))); });
+    std::thread::spawn(move || { let _ = tx.send((true, drain(stdout, limit))); });
+    std::thread::spawn(move || { let _ = err_tx.send((false, drain(stderr, OUTPUT_LIMIT))); });
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {

@@ -5,7 +5,7 @@
 
 use crate::claude_config::{
     KEY_AUTH_TOKEN, KEY_BASE_URL, KEY_DEFAULT_HAIKU, KEY_DEFAULT_OPUS, KEY_DEFAULT_SONNET,
-    KEY_GATEWAY_MODEL_DISCOVERY, KEY_LEGACY_API_KEY, KEY_MODEL,
+    KEY_LEGACY_API_KEY, KEY_MODEL,
 };
 use crate::{codex_auth, codex_config};
 use serde::{Deserialize, Serialize};
@@ -157,9 +157,12 @@ pub fn check_claude(text: Option<&str>, anthropic_base: &str, service: Service) 
             out.push(issue("C4", Level::Warn, "同时设置了两种密钥，可能冲突", Fix::Rewrite));
         }
         // v0.2.11 之前写的配置没有这一项；「沿用当前配置」启动不会重写，只能靠这里提示修复
-        if on_gateway && !non_empty(env, KEY_GATEWAY_MODEL_DISCOVERY) {
+        if on_gateway && !crate::claude_config::discovery_enabled(text) {
             out.push(issue("C7", Level::Warn, "Claude Code 没有打开网关模型发现，/model 列表缺少网关上的其他模型", Fix::Rewrite));
         }
+    }
+    if let Some(message) = crate::claude_config::model_restriction(text) {
+        out.push(issue("C8", Level::Warn, &message, Fix::None));
     }
     if value.get("apiKeyHelper").is_some()
         || [
@@ -175,9 +178,27 @@ pub fn check_claude(text: Option<&str>, anthropic_base: &str, service: Service) 
     out
 }
 
+/// D6：桌面版写了模型列表就不再自动发现，列表要和网关上这把密钥能用的 Claude 模型对得上。
+/// `gateway`：网关目录里的 Claude 模型；读不到目录时由调用方传远程配置里的列表，`verified` 为 false。
+/// 缺了网关上的模型 → 菜单里看不到；`verified` 时还查列表里网关已不提供的 Claude 模型 → 选了会 404。
+/// 列表为空（交给桌面版自动发现）时不报。
+pub fn check_desktop_menu(written: &[String], gateway: &[String], verified: bool) -> Option<Issue> {
+    if written.is_empty() {
+        return None;
+    }
+    let has = |list: &[String], m: &str| list.iter().any(|x| x.trim() == m);
+    let missing = gateway.iter().map(|m| m.trim()).any(|m| !m.is_empty() && !has(written, m));
+    let stale = verified
+        && written.iter().map(|m| m.trim()).any(|m| m.starts_with("claude-") && !has(gateway, m));
+    match (missing, stale) {
+        (false, false) => None,
+        (true, false) => Some(issue("D6", Level::Warn, "Claude 桌面版的模型菜单缺少网关上的其他 Claude 模型", Fix::Rewrite)),
+        _ => Some(issue("D6", Level::Warn, "Claude 桌面版的模型菜单和网关上的 Claude 模型不一致", Fix::Rewrite)),
+    }
+}
+
 /// Claude 桌面版的第三方推理配置（它不读 settings.json，规则单独一套）。
-/// `restart_pending`：配置里还是明文密钥且桌面版正在运行 —— 桌面版启动时会把明文加密，
-/// 还是明文就说明写入后它没重新打开过，运行中的那个还在用旧配置。
+/// `restart_pending` 表示改写此配置前的桌面主进程仍在运行。
 /// `official_chosen`：用户在桌面版里选了 Claude.ai 官方登录。这是用户的选择、不算故障：
 /// 不报问题，用 API 启动时由启动流程弹窗确认切换。
 pub fn check_claude_desktop(
@@ -210,9 +231,7 @@ pub fn check_claude_desktop(
         }
         // 写了模型列表桌面版就不再自动发现：列表里缺的网关模型菜单里看不到。
         // 老版本写的配置只有默认和别名模型，「沿用当前配置」启动不会重写，只能靠这里提示修复
-        if !c.models.is_empty() && extra_models.iter().any(|m| !m.trim().is_empty() && !c.models.iter().any(|x| x == m.trim())) {
-            out.push(issue("D6", Level::Warn, "Claude 桌面版的模型菜单缺少网关上的其他 Claude 模型", Fix::Rewrite));
-        }
+        out.extend(check_desktop_menu(&c.models, extra_models, false));
     }
     // 选了官方登录时重开也不会用这份配置，D4 的「重新打开」提示没有意义
     if restart_pending && !official_chosen {
@@ -245,8 +264,9 @@ pub fn current_claude_desktop(
     let key = if crate::claude_desktop::is_sealed(&raw) { resolve_sealed(&raw, &c)? } else { raw };
     Some(CurrentSetup {
         key,
-        model: c.models.into_iter().next().unwrap_or_default(),
+        model: c.models.first().cloned().unwrap_or_default(),
         aliases: Vec::new(),
+        desktop_menu: c.models,
     })
 }
 
@@ -358,6 +378,8 @@ pub struct CurrentSetup {
     pub model: String,
     /// (别名, 模型)，只有 Claude 有
     pub aliases: Vec<(&'static str, String)>,
+    /// Claude 桌面版写入的整份模型列表（体检 D6 按网关目录核对）；其他工具为空
+    pub desktop_menu: Vec<String>,
 }
 
 pub fn current_claude(text: Option<&str>, anthropic_base: &str) -> Option<CurrentSetup> {
@@ -377,6 +399,7 @@ pub fn current_claude(text: Option<&str>, anthropic_base: &str) -> Option<Curren
             ("sonnet", s(KEY_DEFAULT_SONNET)),
             ("haiku", s(KEY_DEFAULT_HAIKU)),
         ],
+        desktop_menu: Vec::new(),
     })
 }
 
@@ -398,6 +421,7 @@ pub fn current_codex(
         key,
         model: codex_config::current_model(config).unwrap_or_default(),
         aliases: Vec::new(),
+        desktop_menu: Vec::new(),
     })
 }
 
@@ -520,6 +544,26 @@ mod tests {
         let other = desktop("gateway", "https://relay.example", r#","inferenceModels":["m"]"#);
         assert!(check_claude_desktop(Some(&other), CLAUDE_BASE, Service::Current, false, false, &extra).is_empty());
         assert!(check_claude_desktop(Some(&old), CLAUDE_BASE, Service::Official, false, false, &extra).is_empty());
+    }
+
+    /// 读到网关目录时按它核对：缺了要补，列着网关已关掉的 Claude 模型也要重写；非 Claude 的自定义名不管
+    #[test]
+    fn desktop_menu_follows_gateway_catalog() {
+        let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let gateway = v(&["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5", "claude-sonnet-5-5"]);
+        let same = v(&["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-sonnet-5"]);
+        assert!(check_desktop_menu(&same, &gateway, true).is_none());
+        let missing = v(&["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"]);
+        let issue = check_desktop_menu(&missing, &gateway, true).unwrap();
+        assert_eq!((issue.id, issue.text.as_str()), ("D6", "Claude 桌面版的模型菜单缺少网关上的其他 Claude 模型"));
+        let stale = v(&["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-sonnet-5", "claude-sonnet-4-6"]);
+        let issue = check_desktop_menu(&stale, &gateway, true).unwrap();
+        assert_eq!(issue.text, "Claude 桌面版的模型菜单和网关上的 Claude 模型不一致");
+        // 只拿到远程配置列表（未核实）时不判「多余」；没写列表时交给桌面版自动发现
+        assert!(check_desktop_menu(&stale, &v(&["claude-sonnet-5"]), false).is_none());
+        assert!(check_desktop_menu(&[], &gateway, true).is_none());
+        let custom = v(&["my-model", "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-sonnet-5"]);
+        assert!(check_desktop_menu(&custom, &gateway, true).is_none());
     }
 
     #[test]

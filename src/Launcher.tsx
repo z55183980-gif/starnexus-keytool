@@ -109,7 +109,7 @@ export function Launcher(props: {
   onSettings: () => void;
   onAdvanced: () => void;
   onRefresh: () => Promise<void>;
-  checkHealth: (tool: ToolId, service: string, mode: LaunchMode) => Promise<HealthIssue[]>;
+  checkHealth: (tool: ToolId, service: string, mode: LaunchMode, refresh?: boolean) => Promise<HealthIssue[]>;
   /** 写入配置时返回这次改动的备份号（可撤销）；跳转页面或没写入时返回 null */
   onFix: (tool: ToolId, profileId: string | null, fix: Exclude<HealthFix, "none" | "model">, mode: LaunchMode) => Promise<string | null>;
   /** 用备份号还原配置 */
@@ -125,7 +125,7 @@ export function Launcher(props: {
   /** 保存密钥的模型；apply 给出时，随即用这把密钥重新写入该工具的配置 */
   onSaveModel: (profileId: string, patch: { claudeModel?: string; codexModel?: string; codexEffort?: string }, apply?: { tool: ToolId; mode: LaunchMode }) => Promise<boolean>;
   /** 这把密钥能用的模型 */
-  listModels: (profileId: string) => Promise<ModelInfo[]>;
+  listModels: (profileId: string, tool: ToolId) => Promise<ModelInfo[]>;
   /** 输出面板：记录由 App 统一保存，工具页在这里画并写入体检、AI 诊断的结果 */
   logs: LogLine[];
   log: (kind: LogKind, text: string, extra?: { group?: string; batch?: number; actions?: LogAction[] }) => void;
@@ -173,6 +173,8 @@ export function Launcher(props: {
     list.querySelector<HTMLElement>('.service-enable:not(:disabled)')?.focus({ preventScroll: true });
   });
   /** 「更换模型」弹窗里正在编辑的值 */
+  const [capabilities, setCapabilities] = useState<Record<string, string[]>>({});
+  const refreshHealth = useRef(false);
   const [modelEdit, setModelEdit] = useState<{ model: string; effort: string }>({ model: "", effort: "medium" });
   /** 正在换模型的那把密钥（不一定是使用中的那把） */
   const [modelProfileId, setModelProfileId] = useState<string | null>(null);
@@ -238,14 +240,24 @@ export function Launcher(props: {
   useEffect(() => {
     if (!prefs) return;
     let cancelled = false;
+    const force = refreshHealth.current;
+    refreshHealth.current = false;
     // 只体检同意读取过的工具
     for (const tool of TOOL_IDS.filter(consented)) {
-      props.checkHealth(tool, LIVE, modeOf(tool))
+      props.checkHealth(tool, LIVE, modeOf(tool), force)
         .then(r => { if (!cancelled) setHealth(h => ({ ...h, [tool]: r })); })
         .catch(() => { if (!cancelled) setHealth(h => ({ ...h, [tool]: undefined })); });
     }
     return () => { cancelled = true; };
-  }, [!!prefs, readTools.join(), desktopClaude, props.env, props.profiles, props.catalogKey]);
+  }, [!!prefs, readTools.join(), desktopClaude, prefs?.codexMode, props.env, props.profiles, props.catalogKey]);
+  // Manual restarts happen outside this window. Recheck a pending restart on return.
+  const restartWarning = !!health.claude?.some(issue => issue.id === "D4");
+  useEffect(() => {
+    if (!restartWarning || !desktopClaude || !props.configRead?.claude) return;
+    const refreshOnFocus = () => { void props.onRefresh(); };
+    window.addEventListener("focus", refreshOnFocus);
+    return () => window.removeEventListener("focus", refreshOnFocus);
+  }, [restartWarning, desktopClaude, props.configRead?.claude, props.onRefresh]);
   const { onAlerts } = props;
   useEffect(() => {
     const level = (issues: HealthIssue[] | null | undefined) =>
@@ -298,9 +310,12 @@ export function Launcher(props: {
     setModelEdit({ model: modelOf(tool, p), effort: p.codexEffort || "medium" });
     setModelProfileId(p.id);
     setPicker("model");
-    if (modelList?.profileId === p.id && modelList.models && !modelList.error) return;
+    if (tool === "codex") {
+      setCapabilities({});
+      api.codexEfforts(modeOf(tool) === "desktop").then(setCapabilities).catch(() => setCapabilities({}));
+    }
     setModelList({ profileId: p.id, models: null });
-    props.listModels(p.id)
+    props.listModels(p.id, tool)
       .then(models => setModelList(l => l?.profileId === p.id ? { profileId: p.id, models } : l))
       .catch(e => setModelList(l => l?.profileId === p.id ? { profileId: p.id, models: [], error: e instanceof Error ? e.message : String(e) } : l));
   };
@@ -483,7 +498,7 @@ export function Launcher(props: {
   }, [health, streaming]);
   /** 重新体检一个工具并写进日志；一键修复、撤销之后用 */
   const recheck = async (tool: ToolId, title?: string) => {
-    const issues = await props.checkHealth(tool, LIVE, modeOf(tool));
+    const issues = await props.checkHealth(tool, LIVE, modeOf(tool), true);
     lastHealth.current[tool] = `${cfg(tool)?.activeProfileId ?? cfg(tool)?.configurationStatus ?? ""}|${modeOf(tool)}|${issues.map(i => i.id).join(",")}`;
     setHealth(h => ({ ...h, [tool]: issues }));
     reportHealth(tool, issues, title);
@@ -491,6 +506,7 @@ export function Launcher(props: {
   };
   /** 状态卡上的「重新检查」：重新扫描安装情况、配置和环境变量，体检随之自动重跑 */
   const recheckAll = async () => {
+    refreshHealth.current = true;
     setError(null);
     await Promise.all([refresh(), props.onRefresh(), api.envOverrides().then(setOverrides).catch(() => {})]);
     setEnvReportWanted(true);
@@ -729,7 +745,7 @@ export function Launcher(props: {
           <strong>{errors.length ? t("{n} 个问题会导致启动失败", { n: errors.length }) : t("{n} 个提醒", { n: warns.length })}</strong>
           <p className="clamp" title={issues.map(i => t(i.text)).join(" · ")}>{issues.map(i => t(i.text)).join(" · ")}</p>
         </div>
-        {!errors.length && canRepair(warns)
+        {!errors.length && canRepair(warns.filter(issue => issue.id !== "D4"))
           ? <button type="button" className="readiness-action" disabled={disabled} onClick={() => void startRepair(tool)}><UiIcon name="sparkle"/>{t("一键修复")}</button>
           : recheckBtn}
       </div>;
@@ -838,10 +854,17 @@ export function Launcher(props: {
           .map(g => ({ ...g, items: [...g.items].sort((a, b) => Number(fits(b)) - Number(fits(a))) }))
           .sort((a, b) => Number(b.items.some(fits)) - Number(a.items.some(fits)) || Number(b.name === first) - Number(a.name === first));
         const value = modelEdit.model.trim();
-        const unchanged = value === modelOf(tool, target) && (tool !== "codex" || modelEdit.effort === (target.codexEffort || "medium"));
+        const family = value.split("-").pop();
+        const template = Object.keys(capabilities).find(id => id.split("-").pop() === family);
+        const supported = capabilities[value] ?? capabilities[template ?? ""];
+        const efforts = supported?.length ? supported.map(value => ({ value, label: EFFORTS.find(x => x.value === value)?.label ?? value }))
+          : EFFORTS.filter(x => !["max", "ultra"].includes(x.value));
+        const effort = efforts.some(x => x.value === modelEdit.effort) ? modelEdit.effort
+          : efforts.find(x => x.value === "medium")?.value ?? efforts[0].value;
+        const unchanged = value === modelOf(tool, target) && (tool !== "codex" || effort === (target.codexEffort || "medium"));
         return <PickerDialog title={t("{tool} 使用的模型", { tool: meta.name })} onClose={() => setPicker(null)} className="model-dialog"
-          footer={<button className="primary sm" disabled={disabled || !value || unchanged} onClick={async () => {
-            const ok = await props.onSaveModel(target.id, tool === "codex" ? { codexModel: value, codexEffort: modelEdit.effort } : { claudeModel: value }, inUse ? { tool, mode } : undefined);
+          footer={<button className="primary sm" disabled={disabled || !value || !fits(value) || unchanged} onClick={async () => {
+            const ok = await props.onSaveModel(target.id, tool === "codex" ? { codexModel: value, codexEffort: effort } : { claudeModel: value }, inUse ? { tool, mode } : undefined);
             if (ok) setPicker(null);
           }}>{t("保存")}</button>}>
           <p className="settings-note">{t("为「{name}」选择或填写 {tool} 模型。", { name: target.name, tool: meta.name })}</p>
@@ -854,10 +877,10 @@ export function Launcher(props: {
             <span className="model-field-label" id="effort-label">{t("思考深度")}</span>
             {/* 分段选择代替原生下拉框（系统下拉菜单无法统一样式）；说明只显示选中那一档的 */}
             <div className="effort-seg" role="radiogroup" aria-labelledby="effort-label">
-              {EFFORTS.map(x => <button key={x.value} type="button" role="radio" aria-checked={modelEdit.effort === x.value} className="effort-opt" disabled={disabled}
+              {efforts.map(x => <button key={x.value} type="button" role="radio" aria-checked={effort === x.value} className="effort-opt" disabled={disabled}
                 title={t(x.label)} onClick={() => setModelEdit(m => ({ ...m, effort: x.value }))}>{effortLabel(x.value)}</button>)}
             </div>
-            {(() => { const hint = t(EFFORTS.find(x => x.value === modelEdit.effort)?.label ?? "").split(" — ")[1]; return hint && <small className="effort-hint">{hint}</small>; })()}
+            {(() => { const hint = t(efforts.find(x => x.value === effort)?.label ?? "").split(" — ")[1]; return hint && <small className="effort-hint">{hint}</small>; })()}
           </div>}
           <div className="model-field">
           <span className="model-field-label">{t("可用模型")}</span>

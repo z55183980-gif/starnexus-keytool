@@ -499,17 +499,56 @@ pub(crate) fn installed_version(target: Target) -> Result<Option<(String, String
 }
 
 fn version_command(path: &Path) -> Command {
+    cli_command(path, &["--version"])
+}
+
+pub(crate) fn codex_runtime(desktop: bool) -> Result<PathBuf> {
+    let prefs = load_preferences()?;
+    if desktop {
+        let target = Target::CodexDesktop;
+        let apps = if prefs.custom_paths.contains_key(&target) { BTreeMap::new() } else { app_inventory().unwrap_or_default() };
+        let runtime = match discover(target, &prefs, &apps)? {
+            #[cfg(windows)]
+            Some(Location::AppId(_)) => {
+                let mut cmd = Command::new(powershell());
+                cmd.args(["-NoProfile", "-NonInteractive", "-Command", "(Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1).InstallLocation"]);
+                crate::process::output(&mut cmd, crate::process::HELPER_TIMEOUT).ok()
+                    .filter(|out| out.status.success())
+                    .and_then(|out| String::from_utf8(out.stdout).ok())
+                    .filter(|path| !path.trim().is_empty())
+                    .map(|path| PathBuf::from(path.trim()).join("app/resources/codex.exe"))
+            }
+            #[cfg(target_os = "macos")]
+            Some(Location::Bundle(path)) => Some(path.join("Contents/Resources/codex")),
+            Some(Location::Executable(path)) => path.parent().map(|dir| dir.join("resources").join(format!("codex{}", std::env::consts::EXE_SUFFIX))),
+            None => None,
+        };
+        if let Some(path) = runtime.filter(|path| path.is_file()) { return Ok(path); }
+    }
+    match discover(Target::CodexCli, &prefs, &BTreeMap::new())? {
+        Some(Location::Executable(path)) => Ok(path),
+        _ => Err(AppError::Other("未找到可读取模型目录的 Codex 运行程序".into())),
+    }
+}
+
+pub(crate) fn cli_command(path: &Path, args: &[&str]) -> Command {
     #[cfg(windows)]
     {
         use base64::Engine;
-        let script = format!("$ErrorActionPreference='Stop'; & {} --version; if ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}", ps_literal(&path.to_string_lossy()));
+        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
+            let mut cmd = Command::new(path);
+            cmd.args(args);
+            return cmd;
+        }
+        let arguments = args.iter().map(|arg| ps_literal(arg)).collect::<Vec<_>>().join(" ");
+        let script = format!("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; & {} {arguments}; if ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}", ps_literal(&path.to_string_lossy()));
         let mut command = Command::new(powershell());
         command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand"])
             .arg(base64::engine::general_purpose::STANDARD.encode(script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>()));
         command
     }
     #[cfg(not(windows))]
-    { let mut command = Command::new(path); command.arg("--version");
+    { let mut command = Command::new(path); command.args(args);
       if let Ok(value) = cli_path(path) { command.env("PATH", value); }
       command }
 }

@@ -49,7 +49,7 @@ pub struct ClaudeSettings {
     pub opus_model: String,
     pub sonnet_model: String,
     pub haiku_model: String,
-    /// 打开网关模型发现。只给 StarNexus 网关开；false 表示不碰这一项（其他服务的网关不一定支持）
+    /// 打开网关模型发现。第三方服务查询到可用目录时开启，查询失败时保留已有设置
     pub gateway_model_discovery: bool,
 }
 
@@ -179,6 +179,48 @@ pub fn revert(text: Option<&str>) -> Result<Option<String>> {
         serde_json::to_string_pretty(&Value::Object(root))
             .map_err(|e| AppError::JsonParse(e.to_string()))?,
     ))
+}
+
+pub fn discovery_enabled(text: &str) -> bool {
+    serde_json::from_str::<Value>(text).ok().is_some_and(|root| {
+        let value = &root["env"][KEY_GATEWAY_MODEL_DISCOVERY];
+        value == "1" || value == "true" || value == true || value == 1
+    })
+}
+
+/// availableModels 是用户策略，只提示冲突，不重写名单。
+pub fn model_restriction(text: &str) -> Option<String> {
+    let root: Value = serde_json::from_str(text).ok()?;
+    let policy = root.get("availableModels")?;
+    let Some(entries) = policy.as_array().filter(|list| list.iter().all(Value::is_string)) else {
+        return Some("Claude Code 的 availableModels 应为模型名称数组，请检查 settings.json".into());
+    };
+    if entries.is_empty() {
+        return Some("Claude Code 的 availableModels 为空，限制切换模型，请检查 settings.json".into());
+    }
+    let env = &root["env"];
+    let mut blocked = Vec::new();
+    for (key, family) in [(KEY_MODEL, ""), (KEY_DEFAULT_OPUS, "opus"), (KEY_DEFAULT_SONNET, "sonnet"), (KEY_DEFAULT_HAIKU, "haiku")] {
+        let Some(model) = env[key].as_str().map(str::trim).filter(|id| !id.is_empty()) else { continue };
+        let id = model.to_ascii_lowercase();
+        let allowed = entries.iter().filter_map(Value::as_str).any(|entry| {
+            let entry = entry.trim().to_ascii_lowercase();
+            if entry.is_empty() { return false; }
+            if entry == id || entry == family { return true; }
+            if matches!(entry.as_str(), "opus" | "sonnet" | "haiku") {
+                let alias = match entry.as_str() {
+                    "opus" => KEY_DEFAULT_OPUS,
+                    "sonnet" => KEY_DEFAULT_SONNET,
+                    _ => KEY_DEFAULT_HAIKU,
+                };
+                return id.split('-').any(|part| part == entry)
+                    || env[alias].as_str().is_some_and(|name| name.eq_ignore_ascii_case(model));
+            }
+            id.strip_prefix(&entry).is_some_and(|suffix| suffix.starts_with('-') || suffix.starts_with('['))
+        });
+        if !allowed && !blocked.contains(&model) { blocked.push(model); }
+    }
+    (!blocked.is_empty()).then(|| format!("Claude Code 的 availableModels 可能限制以下模型：{}。请检查 settings.json", blocked.join("、")))
 }
 
 /// 读出当前指向，用于界面显示现状
@@ -378,7 +420,7 @@ mod tests {
     }
 
     /// StarNexus 网关打开模型发现，/model 列表才会出现 Fable 等客户端不自带的模型；
-    /// 其他服务不碰这一项：不加，也不删用户自己设的
+    /// 未确认支持时保留用户已有设置
     #[test]
     fn gateway_model_discovery_only_when_asked() {
         let v: Value = serde_json::from_str(&merge(None, &s()).unwrap()).unwrap();
@@ -392,6 +434,22 @@ mod tests {
         let own = r#"{"env":{"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY":"1"}}"#;
         let v: Value = serde_json::from_str(&merge(Some(own), &other).unwrap()).unwrap();
         assert_eq!(v["env"][KEY_GATEWAY_MODEL_DISCOVERY], "1");
+    }
+
+    #[test]
+    fn model_policy_checks_aliases_and_preserves_user_restrictions() {
+        let mut settings = s();
+        settings.model = "claude-opus-4-8".into();
+        settings.opus_model = settings.model.clone();
+        settings.sonnet_model = "claude-sonnet-4-6".into();
+        settings.haiku_model.clear();
+        let allowed = merge(Some(r#"{"availableModels":["opus","claude-sonnet-4"]}"#), &settings).unwrap();
+        assert_eq!(model_restriction(&allowed), None);
+        let blocked = merge(Some(r#"{"availableModels":["sonnet"]}"#), &settings).unwrap();
+        assert!(model_restriction(&blocked).unwrap().contains("claude-opus-4-8"));
+        assert_eq!(serde_json::from_str::<Value>(&blocked).unwrap()["availableModels"], serde_json::json!(["sonnet"]));
+        assert!(model_restriction(r#"{"availableModels":[]}"#).is_some());
+        assert!(!discovery_enabled(r#"{"env":{"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY":"0"}}"#));
     }
 
     #[test]

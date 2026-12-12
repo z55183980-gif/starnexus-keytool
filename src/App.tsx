@@ -27,7 +27,7 @@ import { Launcher, PickerDialog, type Page, type ToolAlerts } from "./Launcher";
 import { UiIcon } from "./UiIcon";
 import { MAX_LOG_LINES, clipLogText, type LogAction, type LogKind, type LogLine } from "./OutputConsole";
 import { effortLabel, pickModel } from "./modelFamilies";
-import { launchWithConfiguration, saveLaunchConfiguration } from "./launchFlow";
+import { fallbackClaudeMenu, gatewayClaudeModels, launchWithConfiguration, saveLaunchConfiguration } from "./launchFlow";
 import { profileServiceUrl, serviceUrlFields } from "./serviceUrl";
 import { t, useLang } from "./i18n";
 import { UpdateBanner, useUpdates } from "./Updates";
@@ -425,10 +425,11 @@ export default function App() {
       const r = await (rebuild ? api.rebuildMinimalConfig : api.applyConfig)({
         profileId,
         baseUrl: baseUrl || remote?.base_url || "",
-        wireApi: remote?.wire_api || "responses",
+        wireApi: "responses",
         ignoreProxy,
         configureCodex: tool === "codex",
         codexDesktop: tool === "codex" && desktop,
+        codexExtraModels: tool === "codex" && desktop ? await codexExtraModels(p) : undefined,
         model: modelFor("codex", p),
         reasoningEffort: p?.codexEffort || "medium",
         cleanupResidue: cleanup,
@@ -441,9 +442,13 @@ export default function App() {
         claudeOpusModel: claudeAliases.opus,
         claudeSonnetModel: claudeAliases.sonnet,
         claudeHaikuModel: claudeAliases.haiku,
-        claudeDesktopExtraModels: p?.custom ? [] : remote?.claude_desktop_extra_models ?? [],
+        ...(tool === "claude" ? await claudeModelSettings(p, desktop) : {}),
       });
       logResult(r);
+      if (r.catalogPending) {
+        await reload(baseUrl);
+        throw new Error(r.warnings.join(" "));
+      }
       setToast({
         kind: "ok",
         text: t("{tool} 已改用「{name}」；请重新打开客户端，实际连接尚未验证", { tool: APP_META[tool].name, name: p?.name ?? t("所选密钥") }),
@@ -508,13 +513,14 @@ export default function App() {
       const request = {
         profileId: service,
         baseUrl: baseUrl || remote?.base_url || BRAND.apiBaseUrl,
-        wireApi: remote?.wire_api || "responses", ignoreProxy,
+        wireApi: "responses", ignoreProxy,
         configureCodex: tool === "codex", configureClaude: tool === "claude",
         model: modelFor("codex", p), reasoningEffort: p?.codexEffort || "medium",
         cleanupResidue: false, overwriteOfficialAuth: false, conservative,
         claudeModel: modelFor("claude", p),
         claudeOpusModel: claudeAliases.opus, claudeSonnetModel: claudeAliases.sonnet, claudeHaikuModel: claudeAliases.haiku,
-        claudeDesktopExtraModels: p?.custom ? [] : remote?.claude_desktop_extra_models ?? [],
+        codexExtraModels: tool === "codex" && mode === "desktop" && action === "save" ? await codexExtraModels(p) : undefined,
+        ...(tool === "claude" && action === "save" ? await claudeModelSettings(p, mode === "desktop") : {}),
       };
       if (action === "save") {
         let backupId = "";
@@ -565,10 +571,10 @@ export default function App() {
   }, [profiles, remote]);
 
   /** 体检：参数与启动时一致，密钥由后端自己从密钥库取 */
-  const checkHealth = (tool: ToolId, service: string, mode: LaunchMode) => {
+  const checkHealth = (tool: ToolId, service: string, mode: LaunchMode, refresh = false) => {
     const p = profiles.find(x => x.id === service);
     const model = p ? modelFor(tool, p) : "";
-    return api.healthCheck({ tool, mode, service, model, baseUrl: baseUrl || remote?.base_url || BRAND.apiBaseUrl, ignoreProxy, opusModel: aliasOpus, sonnetModel: aliasSonnet, haikuModel: aliasHaiku });
+    return api.healthCheck({ tool, mode, service, model, refresh, baseUrl: baseUrl || remote?.base_url || BRAND.apiBaseUrl, ignoreProxy, opusModel: aliasOpus, sonnetModel: aliasSonnet, haikuModel: aliasHaiku });
   };
   /** 体检 / AI 修复的动作。写入了配置时返回备份号（可撤销），其余（跳转页面、没写入）返回 null */
   const fixHealth = async (tool: ToolId, profileId: string | null, fix: "rewrite" | "rebuild" | "keys" | "settings", mode: LaunchMode = "cli"): Promise<string | null> => {
@@ -578,7 +584,7 @@ export default function App() {
     }
     if (fix === "keys") { setPage("keys"); return null; }
     if (fix === "settings") { setShowAdvanced(true); return null; }
-    if (profileId && !busy) return enable(profileId, tool, fix === "rebuild", tool === "claude" && mode === "desktop");
+    if (profileId && !busy) return enable(profileId, tool, fix === "rebuild", mode === "desktop");
     return null;
   };
 
@@ -646,10 +652,34 @@ export default function App() {
     }
   };
   /** 这把密钥能用的模型和各自支持的接口（网关目录）。顺手缓存，给自动挑模型用 */
-  const listModels = async (id: string) => {
-    const list = await api.listProfileModels(id, baseUrl || remote?.base_url || BRAND.apiBaseUrl, ignoreProxy);
+  const listModels = async (id: string, tool?: ToolId) => {
+    const list = await api.listProfileModels(id, baseUrl || remote?.base_url || BRAND.apiBaseUrl, ignoreProxy, tool);
     setCatalogs(c => ({ ...c, [id]: list }));
     return list;
+  };
+  const codexExtraModels = async (p: Profile | undefined) => {
+    if (!p?.hasKey) return undefined;
+    const catalog = await listModels(p.id).catch(() => null);
+    return catalog?.filter(m => m.endpoints.length ? m.endpoints.includes("responses") : /^(gpt-|codex-|o\d)/i.test(m.id))
+      .map(m => m.id);
+  };
+  const claudeModelSettings = async (p: Profile | undefined, desktop: boolean) => {
+    if (!p?.hasKey) return {};
+    if (!desktop && !p.custom) return { claudeGatewayDiscovery: true };
+    // 没有指定默认模型的第三方服务继续由桌面客户端自动发现。
+    if (desktop && p.custom && !p.claudeModel.trim()) return { claudeDesktopExtraModels: [] };
+    const catalog = await listModels(p.id, "claude").catch(() => null);
+    if (!desktop) {
+      const supported = catalog?.some(m => m.id.trim() && (!m.endpoints.length || m.endpoints.includes("messages")));
+      return { claudeGatewayDiscovery: !!supported };
+    }
+    const models = gatewayClaudeModels(catalog, p.custom);
+    if (models.length) return { claudeDesktopExtraModels: models };
+    const fresh = await api.scanEnvironment(baseUrl || remote?.base_url || BRAND.apiBaseUrl, ["claude-desktop"], p.id);
+    const defaults = p.custom ? [] : remote?.claude_desktop_extra_models ?? [];
+    const preserved = fallbackClaudeMenu(fresh.claudeDesktop, p.id, defaults);
+    log("warn", t("无法获取 Claude 模型目录，已优先保留当前服务的模型菜单"));
+    return { claudeDesktopExtraModels: preserved };
   };
 
   const testProfile = async (profile: Profile) => {
@@ -727,7 +757,7 @@ export default function App() {
     return outcome;
   };
   const restartDialog = <>
-    {restartPrompt && <RestartDialog prompt={restartPrompt} onClose={() => setRestartPrompt(null)} log={(kind, text) => setToast({ kind: kind === "info" ? "ok" : kind, text })} />}
+    {restartPrompt && <RestartDialog prompt={restartPrompt} onRestarted={() => { void reload(baseUrl); }} onClose={() => setRestartPrompt(null)} log={(kind, text) => setToast({ kind: kind === "info" ? "ok" : kind, text })} />}
     {confirmAsk && <ConfirmDialog title={confirmAsk.title} body={confirmAsk.body} note={confirmAsk.note}
       cancelLabel={t("取消")} confirmLabel={confirmAsk.confirmLabel} workingLabel={confirmAsk.confirmLabel}
       onCancel={() => { confirmAsk.resolve(false); setConfirmAsk(null); }}

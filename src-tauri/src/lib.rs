@@ -8,6 +8,7 @@ pub mod claude_desktop;
 pub mod client_restart;
 pub mod codex_auth;
 pub mod codex_config;
+mod codex_catalog;
 mod codex_ownership;
 pub mod commands;
 pub mod detect;
@@ -229,6 +230,7 @@ pub fn run() {
             commands::apply_config,
             commands::revert_to_official,
             commands::rebuild_minimal_config,
+            codex_catalog::codex_efforts,
             commands::health_check,
             commands::env_overrides,
             commands::list_profile_models,

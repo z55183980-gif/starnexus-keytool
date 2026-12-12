@@ -86,6 +86,7 @@ export interface SaveProfileRequest {
 
 export interface CodexEnv {
   builtinRelay?: boolean;
+  catalogReady?: boolean;
   homeExists: boolean;
   home: string;
   configState: ConfigState;
@@ -108,6 +109,7 @@ export interface CodexEnv {
 
 export interface ClaudeEnv {
   configuredModels?: string[];
+  gatewayDiscovery?: boolean;
   homeExists: boolean;
   home: string;
   settingsState: SettingsState;
@@ -183,6 +185,7 @@ export interface ApplyRequest {
 
   configureCodex: boolean;
   codexDesktop?: boolean;
+  codexExtraModels?: string[];
   model: string;
   reasoningEffort: string;
   cleanupResidue: boolean;
@@ -196,7 +199,8 @@ export interface ApplyRequest {
   claudeHaikuModel: string;
   /** 写 Claude 桌面版自己的第三方推理配置（和 configureClaude 写的 CLI 配置是两份） */
   configureClaudeDesktop?: boolean;
-  /** 桌面版模型菜单在所选模型之后补上的网关模型（其他服务的密钥传空）。写入和写后核对用同一份 */
+  claudeGatewayDiscovery?: boolean;
+  /** 桌面版菜单在所选模型之后补上的模型，写入和写后核对用同一份。 */
   claudeDesktopExtraModels?: string[];
 }
 
@@ -204,6 +208,7 @@ export interface ApplyResult {
   backupId: string;
   wroteCodexConfig: boolean;
   wroteCodexAuth: boolean;
+  catalogPending?: boolean;
   wroteClaudeSettings: boolean;
   wroteClaudeDesktop?: boolean;
   /** 写了 Claude 桌面版，但它选的是 Claude.ai 官方登录：这份配置不会被使用 */
@@ -216,7 +221,7 @@ export interface ApplyResult {
 export type HealthFix = "rewrite" | "rebuild" | "keys" | "settings" | "model" | "none";
 export interface HealthIssue { id: string; level: "error" | "warn"; text: string; fix: HealthFix }
 /** mode：Claude 桌面版与 CLI 读两份配置，体检按启动方式分开查 */
-export interface HealthRequest { tool: ToolId; service: string; model: string; baseUrl: string; ignoreProxy: boolean; opusModel: string; sonnetModel: string; haikuModel: string; mode: LaunchMode }
+export interface HealthRequest { refresh?: boolean; tool: ToolId; service: string; model: string; baseUrl: string; ignoreProxy: boolean; opusModel: string; sonnetModel: string; haikuModel: string; mode: LaunchMode }
 /** 把配置文件里正在用的 AI 密钥收进密钥列表的结果 */
 export interface AdoptResult { id: string; name: string; existed: boolean }
 

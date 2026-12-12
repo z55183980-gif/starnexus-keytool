@@ -282,3 +282,11 @@ experimental_bearer_token = "other-secret"
         assert_eq!(doc["model_providers"]["starnexus"]["base_url"].as_str(), Some("https://other.example/v1"));
     }
 }
+
+#[test]
+fn rejects_removed_chat_protocol() {
+    let mut cfg = test_cfg();
+    cfg.wire_api = "chat".into();
+    cfg.auth_mode = AuthMode::BearerToken;
+    assert!(apply("", &cfg, false).is_err());
+}

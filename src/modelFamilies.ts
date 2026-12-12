@@ -40,7 +40,9 @@ export const EFFORTS: { value: string; label: string }[] = [
   { value: "low", label: "较低" },
   { value: "medium", label: "中等 — 推荐" },
   { value: "high", label: "较高" },
-  { value: "xhigh", label: "最高 — 部分模型支持" },
+  { value: "xhigh", label: "超高" },
+  { value: "max", label: "Max" },
+  { value: "ultra", label: "Ultra" },
 ];
 /** 思考深度的简称（当前语言）：取「最低 — 最快最省」里破折号前那一段 */
 export const effortLabel = (v: string) => { const e = EFFORTS.find(x => x.value === v); return e ? t(e.label).split(" — ")[0] : v; };
