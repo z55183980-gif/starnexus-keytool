@@ -1,0 +1,94 @@
+name: Verify v0.2.13 installation upgrade
+on:
+  push:
+    branches: [qa/v0.2.13-install-check]
+permissions:
+  actions: read
+  contents: read
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+jobs:
+  windows:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [nsis, msi]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 48957512681
+          name: windows
+          path: candidate
+      - name: Install previous version and upgrade in place
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi = '${{ matrix.format }}' -eq 'msi'
+          $file = if ($msi) {'StarNexus-Key-Tool_Windows_x64.msi'} else {'StarNexus-Key-Tool_Windows_x64-setup.exe'}
+          gh release download v0.2.12 -p $file -D previous
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          foreach ($stage in @(@{dir='previous';version='0.2.12'}, @{dir='candidate';version='0.2.13'})) {
+            $installer = (Resolve-Path (Join-Path $stage.dir $file)).Path
+            if ($msi) {
+              $process = Start-Process msiexec -ArgumentList "/i `"$installer`" /qn /norestart" -Wait -PassThru
+            } else {
+              $process = Start-Process $installer -ArgumentList '/S' -Wait -PassThru
+            }
+            if ($process.ExitCode -notin 0,3010) {throw "Installer returned $($process.ExitCode)"}
+            $roots = @($env:LOCALAPPDATA, $env:ProgramFiles, ${env:ProgramFiles(x86)})
+            $installed = @(foreach ($root in $roots) {
+              Get-ChildItem -LiteralPath (Join-Path $root 'StarNexus Key Tool') -Filter starnexus-keytool.exe -File -ErrorAction SilentlyContinue
+            })
+            if ($installed.Count -ne 1) {throw "Expected a single installed executable, found: $($installed.FullName)"}
+            $exe = $installed[0]
+            if ($exe.VersionInfo.ProductVersion -notmatch ('^' + [regex]::Escape($stage.version) + '(\.|$)')) {throw "Unexpected installed version: $($exe.VersionInfo.ProductVersion)"}
+            if ($stage.dir -eq 'previous') {$oldPath = $exe.FullName} elseif ($oldPath -ne $exe.FullName) {throw "Install path changed"}
+            Write-Host "Installed $($exe.VersionInfo.ProductVersion) at $($exe.FullName)"
+          }
+  macos:
+    runs-on: macos-15
+    steps:
+      - name: Wait for both signed platform artifacts
+        run: gh run watch 48957512681 --exit-status --interval 30
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 48957512681
+          name: macos
+          path: candidate
+      - name: Install previous app and replace with the signed updater bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release download v0.2.12 -p StarNexus-Key-Tool_macOS_universal.zip -D previous
+          mkdir -p "$HOME/Applications" previous/unpacked candidate/unpacked
+          ditto -x -k previous/*.zip previous/unpacked
+          tar -xzf candidate/*.app.tar.gz -C candidate/unpacked
+          old=$(find previous/unpacked -maxdepth 2 -name '*.app' -type d | head -1)
+          new=$(find candidate/unpacked -maxdepth 2 -name '*.app' -type d | head -1)
+          test "$(basename "$old")" = "$(basename "$new")"
+          installed="$HOME/Applications/$(basename "$old")"
+          test ! -e "$installed"
+          for version in 0.2.12 0.2.13; do
+            if [[ $version = 0.2.12 ]]; then
+              ditto "$old" "$installed"
+            else
+              mv "$installed" previous/original.app
+              ditto "$new" "$installed"
+            fi
+            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$installed/Contents/Info.plist")" = "$version"
+            /usr/bin/codesign --verify --deep --strict "$installed"
+            xcrun stapler validate "$installed"
+            executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$installed/Contents/Info.plist")
+            lipo "$installed/Contents/MacOS/$executable" -verify_arch x86_64 arm64
+            "$installed/Contents/MacOS/$executable" >"$RUNNER_TEMP/launch-$version.log" 2>&1 &
+            pid=$!
+            sleep 4
+            kill -0 "$pid"
+            kill "$pid"
+            wait "$pid" || true
+            echo "Installed and launched $version at $installed"
+          done
